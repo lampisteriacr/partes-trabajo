@@ -4000,9 +4000,181 @@ function operariosConJornada(){
  return [...new Set(USUARIOS.filter(u=>u.activo!==false&&(u.rol==='operario'||OPERARIOS.includes(u.nombre))).map(u=>u.nombre))];
 }
 
+
+// Correcciones de trabajo: solo gestión, con historial y protección frente a cambios simultáneos.
+function numeroCorreccion(value,optional=false){
+ const text=String(value??'').trim().replace(',','.');
+ if(!text&&optional)return null;
+ if(!/^\d+(?:\.\d+)?$/.test(text))throw Error('Escribe un número válido; puedes usar coma decimal.');
+ const n=Number(text);if(!Number.isFinite(n)||n<0)throw Error('El número debe ser positivo o cero.');
+ return n;
+}
+function visitaCorreccion(a,index){return index===-1?a:a.historialVisitas?.[index];}
+function camposCorreccion(v){
+ return Object.fromEntries(['operario','horas','horasPorOperario','materiales'].map(k=>[k,clone(v[k]??null)]));
+}
+function prepararCorreccion(base,index,personas,materiales){
+ const original=visitaCorreccion(base,index);
+ if(!original)throw Error('La visita ya no existe.');
+ const next=clone(original),prev=original.horasPorOperario||[];
+ const inicial=personasCorreccion(original);
+ const changed=!equal(inicial,personas);
+ if(changed){
+  validarHorasOperarios(personas,true);
+  next.operario=personas.map(x=>x.operario).join(' + ');
+  next.horasPorOperario=personas.map(x=>({...clone(prev.find(p=>p.operario===x.operario)||{}),...x}));
+  next.horas=sumarHorasOperarios(personas);
+ }
+ next.materiales=clone(materiales);
+ for(const m of materiales){
+  if(!m.nombre?.trim()||!Number.isFinite(m.cantidad)||m.cantidad<0||
+    (m.precio!=null&&(!Number.isFinite(m.precio)||m.precio<0)))throw Error('Revisa los materiales.');
+ }
+ return next;
+}
+function personasCorreccion(v){
+ const names=[...new Set([...operariosDe(v),...(v.horasPorOperario||[]).map(x=>x.operario)])];
+ return names.map(operario=>({operario,horas:(v.horasPorOperario||[]).find(x=>x.operario===operario)?.horas??
+  (names.length===1&&!(v.horasPorOperario||[]).length?v.horas??null:null)}));
+}
+async function guardarCorreccionTrabajo(base,index,edited,correctionId){
+ if(!puedeGestionar())throw Error('Solo gestión puede corregir el trabajo.');
+ exigirOnline();
+ const original=visitaCorreccion(base,index),before=camposCorreccion(original),after=camposCorreccion(edited);
+ const changed=Object.keys(after).filter(k=>!equal(before[k],after[k]));
+ if(!changed.length)return base;
+ const saved=await runTransaction(window.fsDb,async tx=>{
+  const ref=doc(window.fsDb,'avisos',base.id),snap=await tx.get(ref);
+  if(!snap.exists())throw Error('No se encuentra el parte.');
+  const remote={...snap.data(),id:base.id};
+  if(remote.eliminadoEn||remote.eliminado)throw Error('El parte está en la papelera.');
+  if((remote.historialCambios||[]).some(x=>x.id===correctionId)){
+   if(!equal(camposCorreccion(visitaCorreccion(remote,index)||{}),after))
+    throw Error('La corrección anterior ya se guardó. Vuelve a abrir el editor para hacer nuevos cambios.');
+   return remote;
+  }
+  if(['estado','fecha','pendienteContinuar','visitaActualId'].some(k=>!equal(remote[k],base[k]))||
+    (remote.historialVisitas||[]).length!==(base.historialVisitas||[]).length)
+   throw Error('La visita ha cambiado. Cierra el editor y vuelve a abrir el parte.');
+  const current=visitaCorreccion(remote,index);
+  if(!current||!equal(camposCorreccion(current),before)||
+    (index!==-1&&!equal(current.visitaId,original.visitaId)))
+   throw Error('Las horas, personas o materiales han cambiado en otro dispositivo. Vuelve a abrir el editor.');
+  const patch={};
+  if(index===-1)for(const k of changed)patch[k]=after[k];
+  else{
+   patch.historialVisitas=clone(remote.historialVisitas);
+   for(const k of changed)patch.historialVisitas[index][k]=after[k];
+   // Los partes pendientes de continuar pueden conservar una copia de la última visita.
+   if(remote.pendienteContinuar&&index===remote.historialVisitas.length-1)
+    for(const k of changed)if(equal(remote[k],original[k]))patch[k]=after[k];
+  }
+  const cambios=Object.fromEntries(changed.map(k=>[k,{antes:before[k],despues:after[k]}]));
+  patch.historialCambios=[...(remote.historialCambios||[]),{
+   id:correctionId,fecha:new Date().toISOString(),por:usuarioActual.nombre,
+   tipo:'Corrección de trabajo',visita:index===-1?'actual':index+1,cambios
+  }];
+  patch.actualizadoEn=new Date().toISOString();patch.actualizadoPor=usuarioActual.id;
+  const next={...remote,...patch};validarAviso(next);tx.update(ref,patch);return next;
+ });
+ const check=await getDocFromServer(doc(window.fsDb,'avisos',base.id));
+ if(!check.exists()||!(check.data().historialCambios||[]).some(x=>x.id===correctionId))
+  throw Error('No se ha podido confirmar. Conserva esta pantalla y vuelve a pulsar Guardar.');
+ const confirmed={...check.data(),id:base.id};
+ const pos=TODOS_AVISOS.findIndex(a=>a.id===base.id);
+ if(pos>=0)TODOS_AVISOS[pos]=clone(confirmed);
+ actualizarVisibles();refrescarVistaActiva();programarCopiaCarpeta(confirmed);
+ return confirmed;
+}
+function abrirCorreccionTrabajo(id){
+ if(!puedeGestionar())return;
+ const base=copiaEditable(id);if(!base||base.eliminadoEn)return;
+ if(document.getElementById('visita-visual')?.dataset.editado==='1'){
+  mostrarToast('Guarda primero los cambios pendientes de la visita.');return;
+ }
+ document.getElementById('corregir-trabajo-dialog')?.remove();
+ if(!document.getElementById('corregir-trabajo-estilo')){
+  const style=document.createElement('style');style.id='corregir-trabajo-estilo';
+  style.textContent='#corregir-trabajo-dialog::backdrop{background:rgba(10,20,10,.65)}#corregir-trabajo-dialog label{display:block;min-width:0;font-size:14px;font-weight:600}#corregir-trabajo-dialog input,#corregir-trabajo-dialog select{display:block;width:100%;min-width:0;box-sizing:border-box;padding:12px;margin:6px 0;border:1px solid #bbcbb3;border-radius:8px;font-size:16px;background:white;color:#152015}#corregir-trabajo-dialog .material-visual{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}#corregir-trabajo-dialog .btn{white-space:normal;max-width:100%}#corregir-trabajo-dialog p{line-height:1.5}#corregir-trabajo-dialog :focus-visible{outline:3px solid #488C2B;outline-offset:2px}';
+  document.head.append(style);
+ }
+ const dialog=document.createElement('dialog');dialog.id='corregir-trabajo-dialog';
+ dialog.style.cssText='width:min(720px,94vw);max-height:90dvh;overflow:auto;border:2px solid #488C2B;border-radius:18px;padding:20px;box-sizing:border-box;background:#fff;color:#152015';
+ dialog.setAttribute('aria-labelledby','corregir-titulo');
+ const targets=(base.historialVisitas||[]).map((v,i)=>({index:i,label:'Visita '+(i+1)+' · '+(v.fechaTrabajo||v.fecha?.slice(0,10)||'Sin fecha')}));
+ if(!base.pendienteContinuar||!targets.length)targets.push({index:-1,label:'Visita actual · '+(base.fecha||'Sin fecha')});
+ let index=targets.at(-1).index,people=[],materials=[],dirty=false,busy=false,correctionId=uid();
+ dialog.innerHTML='<h2 id="corregir-titulo">Modificar horas, materiales y personas</h2><p>Parte Nº '+escapeHtml(base.numero||'')+' · '+escapeHtml(base.cliente)+'</p><label>Visita que quieres corregir<select id="corregir-visita">'+targets.map(v=>'<option value="'+v.index+'">'+escapeHtml(v.label)+'</option>').join('')+'</select></label><div id="corregir-campos"></div><p role="status" id="corregir-estado"></p><div style="display:flex;gap:12px;flex-wrap:wrap"><button type="button" class="btn btn-primary" id="corregir-guardar">Guardar corrección</button><button type="button" class="btn btn-outline" id="corregir-cancelar">Cancelar</button></div>';
+ document.body.append(dialog);
+ const host=dialog.querySelector('#corregir-campos'),status=dialog.querySelector('#corregir-estado'),select=dialog.querySelector('#corregir-visita');
+ select.value=String(index);
+ function mark(){dirty=true;status.textContent='Cambios pendientes de guardar';}
+ function draw(){
+  host.innerHTML='<h3>Personas y horas</h3><p>Indica las horas de cada persona. Se suman como horas de mano de obra.</p><div id="corregir-personas"></div><button type="button" class="btn btn-outline" id="corregir-add-persona">＋ Añadir persona</button><p id="corregir-total"></p><h3>Materiales</h3><p>Precios por unidad SIN IVA. Puedes dejarlos sin valorar.</p><div id="corregir-materiales"></div><button type="button" class="btn btn-outline" id="corregir-add-material">＋ Añadir material</button>';
+  const list=host.querySelector('#corregir-personas');
+  people.forEach((p,i)=>{
+   const row=document.createElement('div');row.style.cssText='display:flex;align-items:end;gap:8px;flex-wrap:wrap;margin:12px 0';
+   const names=[...new Set([...(OPERARIOS||[]),...people.map(x=>x.operario)])].filter(Boolean);
+   row.innerHTML='<label style="flex:1;min-width:150px">Persona<select data-persona><option value="">Selecciona una persona</option>'+names.map(n=>'<option value="'+escapeHtml(n)+'">'+escapeHtml(n)+'</option>').join('')+'</select></label><label style="width:115px">Horas<input data-horas inputmode="decimal" type="text" placeholder="Ej.: 1,5"></label><button type="button" class="btn btn-outline" aria-label="Quitar persona '+(i+1)+'">Quitar</button>';
+   row.querySelector('select').value=p.operario;row.querySelector('input').value=p.horas??'';
+   row.querySelector('select').onchange=e=>{p.operario=e.target.value;mark();};
+   row.querySelector('input').oninput=e=>{p.horas=e.target.value;mark();total();};
+   row.querySelector('button').onclick=()=>{people.splice(i,1);mark();draw();};
+   list.append(row);
+  });
+  const mats=host.querySelector('#corregir-materiales');
+  materials.forEach((m,i)=>{
+   const row=document.createElement('section');row.className='actividad-card';
+   row.innerHTML=materialesVisualesHTML([m])+'<button type="button" class="btn btn-outline">Quitar material</button>';
+   for(const [field,key]of [['nombre','nombre'],['cantidad','cantidad'],['precio','precio']])
+    row.querySelector('[data-material-'+field+']').oninput=e=>{m[key]=e.target.value;mark();};
+   row.querySelector('button').onclick=()=>{materials.splice(i,1);mark();draw();};mats.append(row);
+  });
+  host.querySelector('#corregir-add-persona').onclick=()=>{people.push({operario:'',horas:null});mark();draw();host.querySelector('#corregir-personas div:last-child select')?.focus();};
+  host.querySelector('#corregir-add-material').onclick=()=>{materials.push({nombre:'',cantidad:1,precio:null});mark();draw();host.querySelector('#corregir-materiales section:last-child input')?.focus();};
+  total();
+ }
+ function total(){try{
+  const nums=people.map(p=>numeroCorreccion(p.horas,true));
+  host.querySelector('#corregir-total').textContent=nums.some(n=>n==null)?'Horas pendientes de repartir · total anterior: '+(visitaCorreccion(base,index).horas??'—')+' h':'Total: '+(Math.round(nums.reduce((a,b)=>a+b,0)*100)/100).toLocaleString('es-ES')+' h';
+ }catch{host.querySelector('#corregir-total').textContent='Revisa las horas indicadas.';}}
+ function load(){const v=visitaCorreccion(base,index);people=personasCorreccion(v);materials=clone(v.materiales||[]);dirty=false;status.textContent='';draw();}
+ select.onchange=()=>{if(dirty&&!confirm('¿Descartar los cambios sin guardar de esta visita?')){select.value=String(index);return;}index=Number(select.value);correctionId=uid();load();};
+ function close(){if(busy)return;if(dirty&&!confirm('¿Cerrar sin guardar esta corrección?'))return;dialog.close();dialog.remove();}
+ dialog.querySelector('#corregir-cancelar').onclick=close;
+ dialog.addEventListener('cancel',e=>{e.preventDefault();close();});
+ dialog.querySelector('#corregir-guardar').onclick=async()=>{
+  if(busy)return;
+  try{
+   const persons=people.map(p=>({...p,horas:numeroCorreccion(p.horas,true)}));
+   const mats=materials.map(m=>({...m,nombre:m.nombre.trim(),cantidad:numeroCorreccion(m.cantidad),precio:numeroCorreccion(m.precio,true)}));
+   const edited=prepararCorreccion(base,index,persons,mats);
+   busy=true;dialog.querySelectorAll('button,input,select').forEach(el=>el.disabled=true);status.textContent='Guardando y comprobando…';
+   await guardarCorreccionTrabajo(base,index,edited,correctionId);
+   dirty=false;dialog.close();dialog.remove();abrirGestionParte(id);mostrarToast('✓ Corrección guardada');
+  }catch(e){status.textContent=e.message;busy=false;dialog.querySelectorAll('button,input,select').forEach(el=>el.disabled=false);}
+ };
+ load();dialog.showModal();
+}
+function montarBotonCorreccion(id){
+ const a=copiaEditable(id),sheet=document.getElementById('sheet');
+ if(!puedeGestionar()||!a||a.eliminadoEn||esPresupuesto(a)||!sheet||sheet.querySelector('[data-corregir-trabajo]'))return;
+ const button=document.createElement('button');button.type='button';button.className='btn btn-primary';
+ button.dataset.corregirTrabajo=id;button.textContent='✎ Modificar horas, materiales y personas';
+ button.onclick=()=>abrirCorreccionTrabajo(id);
+ const title=sheet.querySelector('h2');if(title)title.after(button);else sheet.prepend(button);
+}
+const detalleAntesCorreccion=openDetalle;
+openDetalle=function(id){detalleAntesCorreccion(id);montarBotonCorreccion(id);};
+const realizadoAntesCorreccion=openParteRealizado;
+openParteRealizado=function(id){realizadoAntesCorreccion(id);montarBotonCorreccion(id);};
+const archivadoAntesCorreccion=openParteArchivado;
+openParteArchivado=function(id){archivadoAntesCorreccion(id);montarBotonCorreccion(id);};
+const gestionAntesCorreccion=abrirGestionParte;
+abrirGestionParte=function(id){gestionAntesCorreccion(id);montarBotonCorreccion(id);};
+
+
 iniciarV2();
-
-
 </script>
 </body>
 </html>
